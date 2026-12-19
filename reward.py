@@ -450,6 +450,38 @@ def extract_final_answer(text: str) -> str:
     return final_answer
 
 
+def _unmatched_numbers(
+    gt_numbers: list[tuple[float, str]],
+    pred_numbers: list[tuple[float, str]],
+    tolerance: float,
+) -> list[float]:
+    """Match unordered answers without using a predicted occurrence twice."""
+    predictions = [normalize_number_with_units(*item) for item in pred_numbers]
+    candidates = []
+    for item in gt_numbers:
+        value, unit = normalize_number_with_units(*item)
+        candidates.append([
+            i for i, (other, other_unit) in enumerate(predictions)
+            if units_compatible(unit, other_unit)
+            and (other == 0 if value == 0 else abs(value - other) / abs(value) <= tolerance)
+        ])
+
+    # With overlapping tolerances, an earlier match may need to move.
+    owner: dict[int, int] = {}
+
+    def assign(gt_index: int, seen: set[int]) -> bool:
+        for i in candidates[gt_index]:
+            if i in seen:
+                continue
+            seen.add(i)
+            if i not in owner or assign(owner[i], seen):
+                owner[i] = gt_index
+                return True
+        return False
+
+    return [value for i, (value, _) in enumerate(gt_numbers) if not assign(i, set())]
+
+
 def fuzzy_match_answer(ground_truth: str, predicted: str, tolerance: float = 0.00) -> tuple[bool, str]:
     """
     Fuzzy match predicted answer against ground truth with robust handling.
@@ -505,53 +537,15 @@ def fuzzy_match_answer(ground_truth: str, predicted: str, tolerance: float = 0.0
             pred_non_years = [(n, c) for n, c in pred_numbers
                              if not is_likely_year(n) or any(is_likely_year(g) for g, _ in gt_numbers)]
 
-            matched_gt = []
-            unmatched_gt = []
+            text_matches, rationale = check_text_overlap(ground_truth, predicted)
+            if not text_matches:
+                return False, rationale
 
-            for gt_val, gt_context in gt_numbers:
-                try:
-                    gt_base, gt_unit = normalize_number_with_units(gt_val, gt_context)
-                except Exception as e:
-                    raise ValueError(f"Failed to normalize GT number {gt_val}: {e}") from e
-
-                # Try to find this GT number in predictions
-                found_match = False
-                for pred_val, pred_context in pred_non_years:
-                    try:
-                        pred_base, pred_unit = normalize_number_with_units(pred_val, pred_context)
-                    except Exception as e:
-                        raise ValueError(f"Failed to normalize prediction number {pred_val}: {e}") from e
-
-                    if not units_compatible(gt_unit, pred_unit):
-                        continue
-
-                    # Compare base numbers
-                    if gt_base == 0:
-                        if pred_base == 0:
-                            # For multi-number lists, also check text overlap
-                            text_matches, _ = check_text_overlap(ground_truth, predicted)
-                            if text_matches:
-                                found_match = True
-                                break
-                    else:
-                        diff_pct = abs(gt_base - pred_base) / abs(gt_base)
-                        if diff_pct <= tolerance:
-                            # For multi-number lists, also check text overlap
-                            text_matches, _ = check_text_overlap(ground_truth, predicted)
-                            if text_matches:
-                                found_match = True
-                                break
-
-                if found_match:
-                    matched_gt.append(gt_val)
-                else:
-                    unmatched_gt.append(gt_val)
-
-            # All GT numbers must be matched
-            if len(matched_gt) == len(gt_numbers):
+            unmatched_gt = _unmatched_numbers(gt_numbers, pred_non_years, tolerance)
+            if not unmatched_gt:
                 return True, f"List match: All {len(gt_numbers)} numbers found in prediction"
-            else:
-                return False, f"List mismatch: Found {len(matched_gt)}/{len(gt_numbers)} numbers. Missing: {unmatched_gt}"
+            matched_count = len(gt_numbers) - len(unmatched_gt)
+            return False, f"List mismatch: Found {matched_count}/{len(gt_numbers)} numbers. Missing: {unmatched_gt}"
 
         else:
             # Single number answer
