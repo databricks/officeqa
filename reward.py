@@ -6,6 +6,7 @@ from reward import score_answer
 score = score_answer(ground_truth, predicted, tolerance)
 """
 
+import math
 import re
 
 def normalize_text(text: str) -> str:
@@ -738,6 +739,89 @@ def _is_direct_answer_only(ground_truth: str, predicted: str) -> tuple[bool, str
     return True, "Direct answer only"
 
 
+# Where an explanation starts on the answer line: an opening parenthesis, a spaced dash or a colon.
+_EXPLANATION_START_RE = re.compile(r"\(|\s[\u2014\u2013-]\s|:")
+_EMPHASIS_CHARS = "*_`"
+# A number in the explanation competes with the answer when it differs from it by this much or less.
+_COMPETING_VALUE_RELATIVE_BAND = 0.01
+# The same quantity is often restated as a percent/fraction or in thousands.
+_RESTATEMENT_SCALES = (1.0, 0.01, 100.0, 0.001, 1000.0)
+
+
+def _split_headline_answer(predicted: str) -> tuple[str, str]:
+    """Split the first non-empty line into the answer and the explanation that follows it."""
+    lines = [line for line in predicted.strip().splitlines() if line.strip()]
+    if not lines:
+        return "", ""
+    first_line = lines[0].strip().strip(_EMPHASIS_CHARS).strip()
+    match = _EXPLANATION_START_RE.search(first_line)
+    if match is None:
+        return first_line, ""
+    return first_line[: match.start()].strip().strip(_EMPHASIS_CHARS).strip(), first_line[match.start() :]
+
+
+def _decimal_places(number_text: str) -> int:
+    return len(number_text.split(".")[1]) if "." in number_text else 0
+
+
+def _explanation_has_competing_value(ground_truth: str, explanation: str) -> bool:
+    """
+    True when the explanation states a different value for the answer itself.
+
+    A number competes when, at any restatement scale, it is not equal to an
+    expected number but is within the relative band of it or rounds to it at
+    the expected number's own precision (0.03 vs 2.98%, 1990 vs 1991).
+    """
+    if not explanation.strip():
+        return False
+    expected = [
+        (abs(float(text.replace(",", ""))), _decimal_places(text))
+        for text in re.findall(r"\d[\d,]*(?:\.\d+)?", _normalize_numeric_formatting(ground_truth))
+    ]
+    for value, _, _, _ in extract_numbers_with_context(explanation):
+        scaled = [abs(value) * scale for scale in _RESTATEMENT_SCALES]
+        for expected_value, places in expected:
+            if expected_value == 0:
+                continue
+            if any(math.isclose(candidate, expected_value, rel_tol=1e-9) for candidate in scaled):
+                continue
+            if any(
+                abs(candidate - expected_value) / expected_value <= _COMPETING_VALUE_RELATIVE_BAND
+                or math.isclose(round(candidate, places), expected_value, rel_tol=1e-9)
+                for candidate in scaled
+            ):
+                return True
+    return False
+
+
+def _match_headline_answer(ground_truth: str, predicted: str, tolerance: float) -> tuple[bool, str]:
+    """
+    Score an answer that states the value first and then explains it.
+
+    The text before the explanation must pass the same direct-answer guard and
+    matcher as any short answer, and the explanation on that line must not
+    state a competing value. Later lines are working and are not scored,
+    unless one of them is a bare value (no words) that differs from the key.
+    """
+    headline, explanation = _split_headline_answer(predicted)
+    if not headline or headline == predicted.strip():
+        return False, "No separate headline answer"
+    later_lines = [line.strip() for line in predicted.strip().splitlines() if line.strip()][1:]
+    for line in later_lines:
+        is_bare_value = not re.search(r"[A-Za-z]", line) and _is_direct_answer_only(ground_truth, line)[0]
+        if is_bare_value and not fuzzy_match_answer(ground_truth, line, tolerance)[0]:
+            return False, "A later line states a different bare value"
+    is_direct_answer, direct_rationale = _is_direct_answer_only(ground_truth, headline)
+    if not is_direct_answer:
+        return False, direct_rationale
+    is_match, rationale = fuzzy_match_answer(ground_truth, headline, tolerance)
+    if not is_match:
+        return False, rationale
+    if _explanation_has_competing_value(ground_truth, explanation):
+        return False, "Explanation states a competing value for the answer"
+    return True, f"Headline answer match. {rationale}"
+
+
 def score_answer(ground_truth: str, predicted: str, tolerance: float = 0.00) -> float:
     """
     Score the answer using robust fuzzy matching.
@@ -750,7 +834,8 @@ def score_answer(ground_truth: str, predicted: str, tolerance: float = 0.00) -> 
     try:
         ok, _ = _is_direct_answer_only(ground_truth, predicted)
         if not ok:
-            return 0.0
+            is_headline_match, _ = _match_headline_answer(ground_truth, predicted, tolerance)
+            return 1.0 if is_headline_match else 0.0
 
         is_correct, _ = fuzzy_match_answer(ground_truth, predicted, tolerance)
     except Exception:
