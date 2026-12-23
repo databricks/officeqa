@@ -801,16 +801,16 @@ def _match_headline_answer(ground_truth: str, predicted: str, tolerance: float) 
     The text before the explanation must pass the same direct-answer guard and
     matcher as any short answer, and the explanation on that line must not
     state a competing value. Later lines are working and are not scored,
-    unless one of them is itself a different standalone answer.
+    unless one of them is a bare value (no words) that differs from the key.
     """
     headline, explanation = _split_headline_answer(predicted)
     if not headline or headline == predicted.strip():
         return False, "No separate headline answer"
     later_lines = [line.strip() for line in predicted.strip().splitlines() if line.strip()][1:]
     for line in later_lines:
-        is_standalone_answer = _is_direct_answer_only(ground_truth, line)[0]
-        if is_standalone_answer and not fuzzy_match_answer(ground_truth, line, tolerance)[0]:
-            return False, "A later line states a different standalone answer"
+        is_bare_value = not re.search(r"[A-Za-z]", line) and _is_direct_answer_only(ground_truth, line)[0]
+        if is_bare_value and not fuzzy_match_answer(ground_truth, line, tolerance)[0]:
+            return False, "A later line states a different bare value"
     is_direct_answer, direct_rationale = _is_direct_answer_only(ground_truth, headline)
     if not is_direct_answer:
         return False, direct_rationale
